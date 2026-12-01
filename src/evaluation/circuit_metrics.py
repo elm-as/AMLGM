@@ -22,23 +22,30 @@ from src.evaluation.subgraph_case_extractor import extract_suspicious_subgraph_c
 def _collect_test_positive_circuits(
     graph: TemporalGraphBundle,
 ) -> tuple[dict[int, list[int]], dict[int, str]]:
-    """Collect complete laundering circuits whose first edge starts at or after t_cut."""
-    test_indices = np.flatnonzero(graph.test_full_mask)
+    """Collect complete laundering circuits strictly within the test_dense window."""
+    dense_indices = np.flatnonzero(graph.test_dense_mask)
     c_edges: dict[int, list[int]] = defaultdict(list)
     c_types: dict[int, str] = {}
-    all_min_ts: dict[int, int] = {}
+    all_bounds: dict[int, list[int]] = {}
 
     for idx in range(len(graph.edge_circuit_id)):
         cid = int(graph.edge_circuit_id[idx])
         if cid < 0:
             continue
         ts_val = int(graph.edge_ts_min[idx])
-        if cid not in all_min_ts or ts_val < all_min_ts[cid]:
-            all_min_ts[cid] = ts_val
+        if cid not in all_bounds:
+            all_bounds[cid] = [ts_val, ts_val]
+        else:
+            all_bounds[cid][0] = min(all_bounds[cid][0], ts_val)
+            all_bounds[cid][1] = max(all_bounds[cid][1], ts_val)
 
-    for idx in test_indices.tolist():
+    for idx in dense_indices.tolist():
         cid = int(graph.edge_circuit_id[idx])
-        if cid < 0 or all_min_ts.get(cid, -1) < graph.t_cut_min:
+        bounds = all_bounds.get(cid)
+        if cid < 0 or bounds is None:
+            continue
+        # Exclude circuits starting before t_cut or spilling into the sparse synthetic tail.
+        if bounds[0] < graph.t_cut_min or bounds[1] >= graph.t_dense_end_min:
             continue
         c_edges[cid].append(idx)
         c_types[cid] = graph.edge_pattern_type[idx]
@@ -78,7 +85,9 @@ def _grow_negative_ego_subgraph(
                 continue
             seen_edges.add(edge_idx)
             chosen.append(edge_idx)
-            nbr = int(graph.edge_dst[edge_idx])
+            src_node = int(graph.edge_src[edge_idx])
+            dst_node = int(graph.edge_dst[edge_idx])
+            nbr = dst_node if src_node == curr else src_node
             if nbr not in visited_nodes:
                 visited_nodes.add(nbr)
                 frontier.append(nbr)
@@ -170,12 +179,19 @@ def _compute_operating_metrics(
     return fp, precision, achieved_recall, fpr
 
 
+def _safe_binary_metrics(y_true: np.ndarray, scores: np.ndarray) -> tuple[float, float]:
+    """Compute (PR-AUC, ROC-AUC) safely when a split is empty or single-class."""
+    if len(y_true) == 0 or len(np.unique(y_true)) < 2:
+        return 0.0, 0.0
+    return float(average_precision_score(y_true, scores)), float(roc_auc_score(y_true, scores))
+
+
 def _build_pattern_breakdown(
     circuit_meta: tuple[dict[int, list[int]], dict[int, str]],
     neg_groups: list[list[int]],
     model_scores: tuple[np.ndarray, np.ndarray],
 ) -> tuple[PatternBreakdownRow, ...]:
-    """Compute per-pattern circuit PR-AUC comparing GraphSAGE against Rule baseline."""
+    """Compute prevalence-matched (1:5) per-pattern circuit PR-AUC."""
     pos_groups, c_types = circuit_meta
     gnn_full, rule_full = model_scores
     rows: list[PatternBreakdownRow] = []
@@ -184,8 +200,10 @@ def _build_pattern_breakdown(
         if not p_cids:
             continue
         p_groups = [pos_groups[cid] for cid in p_cids]
-        gnn_pr, _ = _score_circuit_groups(gnn_full, p_groups, neg_groups)
-        rule_pr, _ = _score_circuit_groups(rule_full, p_groups, neg_groups)
+        matched_n = min(len(neg_groups), max(5, len(p_groups) * 5))
+        matched_negs = neg_groups[:matched_n]
+        gnn_pr, _ = _score_circuit_groups(gnn_full, p_groups, matched_negs)
+        rule_pr, _ = _score_circuit_groups(rule_full, p_groups, matched_negs)
         med_edges = float(np.median([len(g) for g in p_groups]))
         mean_score = float(np.mean([float(gnn_full[g].mean()) for g in p_groups]))
         rows.append(
@@ -234,9 +252,8 @@ def evaluate_aml_models(
         full_arr[test_offset_full] = pred.test_full_scores
         full_score_map[pred.model_name] = full_arr
 
-        edge_pr_dense = float(average_precision_score(y_dense, pred.test_dense_scores))
-        edge_roc_dense = float(roc_auc_score(y_dense, pred.test_dense_scores))
-        edge_pr_full = float(average_precision_score(y_full, pred.test_full_scores))
+        edge_pr_dense, edge_roc_dense = _safe_binary_metrics(y_dense, pred.test_dense_scores)
+        edge_pr_full, _ = _safe_binary_metrics(y_full, pred.test_full_scores)
         c_pr_max, c_pr_mean = _score_circuit_groups(full_arr, pos_groups, neg_groups)
 
         fp, prec, rec, fpr = _compute_operating_metrics(y_dense, pred.test_dense_scores, recall_target)

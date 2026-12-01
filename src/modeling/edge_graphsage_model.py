@@ -10,7 +10,7 @@ import torch
 from torch import nn
 
 from src.core.aml_config import GnnHyperparamsConfig
-from src.core.aml_contracts import ModelPredictions, MotifFeatureMatrix, TemporalGraphBundle
+from src.core.aml_contracts import AmlDataError, ModelPredictions, MotifFeatureMatrix, TemporalGraphBundle
 
 NODE_STAT_DIM = 6
 
@@ -130,8 +130,11 @@ def _build_snapshot_buckets(
 ) -> list[tuple[np.ndarray, torch.Tensor, torch.Tensor]]:
     """Precompute causal snapshot edges and node stats for each time bucket."""
     buckets: list[tuple[np.ndarray, torch.Tensor, torch.Tensor]] = []
+    if len(graph.edge_ts_min) == 0:
+        return buckets
+    min_ts = min(0, int(graph.edge_ts_min.min()))
     max_ts = int(graph.edge_ts_min.max())
-    for b_start in range(0, max_ts + 1, bucket_min):
+    for b_start in range(min_ts, max_ts + 1, bucket_min):
         b_end = b_start + bucket_min
         target_idx = np.flatnonzero((graph.edge_ts_min >= b_start) & (graph.edge_ts_min < b_end))
         if len(target_idx) == 0:
@@ -185,26 +188,24 @@ def _train_one_epoch(
     train_context: tuple[list[tuple[np.ndarray, torch.Tensor, torch.Tensor]], TemporalGraphBundle],
     tensors: tuple[torch.Tensor, torch.Tensor, torch.optim.Optimizer, nn.Module],
 ) -> None:
-    """Run one causal-snapshot training epoch across fit buckets."""
+    """Run one causal-snapshot training epoch with per-bucket gradient accumulation."""
     fit_buckets, graph = train_context
     scaled_feats, labels_t, optimizer, loss_fn = tensors
+    total_edges = sum(len(b[0]) for b in fit_buckets)
+    if total_edges == 0:
+        return
     model.train()
     optimizer.zero_grad()
-    total_loss = torch.tensor(0.0, dtype=torch.float32)
-    total_edges = 0
     for target_idx, hist_edges, node_x in fit_buckets:
         node_emb = model.encode_nodes(node_x, hist_edges)
         pairs = torch.from_numpy(
             np.vstack([graph.edge_src[target_idx], graph.edge_dst[target_idx]]).astype(np.int64)
         )
         logits = model.score_edges(node_emb, (pairs, scaled_feats[target_idx]))
-        loss = loss_fn(logits, labels_t[target_idx])
-        total_loss = total_loss + loss * len(target_idx)
-        total_edges += len(target_idx)
-    if total_edges > 0:
-        (total_loss / float(total_edges)).backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
-        optimizer.step()
+        weight = float(len(target_idx)) / float(total_edges)
+        (loss_fn(logits, labels_t[target_idx]) * weight).backward()
+    torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+    optimizer.step()
 
 
 def train_directed_graphsage(
@@ -223,10 +224,14 @@ def train_directed_graphsage(
         ``ModelPredictions`` on validation, dense test, and full test windows.
     """
     t0 = time.perf_counter()
+    if len(graph.edge_src) == 0:
+        raise AmlDataError("Cannot train GraphSAGE on an empty temporal graph.")
     torch.manual_seed(hp.seed)
     np.random.seed(hp.seed)
 
     fit_mask = graph.edge_ts_min < graph.t_val_min
+    if not np.any(fit_mask):
+        raise AmlDataError("Cannot train GraphSAGE: no training edges precede t_val_min.")
     feats = motifs.combined_matrix
     mean = feats[fit_mask].mean(axis=0, keepdims=True)
     std = np.maximum(feats[fit_mask].std(axis=0, keepdims=True), 1e-4)

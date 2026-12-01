@@ -140,17 +140,22 @@ def _sample_background_subset(
     rng = np.random.default_rng(sampling.seed)
 
     inc_pos = _select_incident_background(bg_df, launder_nodes, sampling.max_incident_bg_per_node)
+    inc_nodes = np.unique(
+        np.concatenate([bg_df["src_id"].to_numpy()[inc_pos], bg_df["dst_id"].to_numpy()[inc_pos]])
+    ) if len(inc_pos) > 0 else np.empty(0, dtype=np.int32)
     all_nodes = np.unique(np.concatenate([bg_df["src_id"].to_numpy(), bg_df["dst_id"].to_numpy()]))
     non_launder = all_nodes[~np.isin(all_nodes, list(launder_nodes))]
     pick_n = min(n_accounts, len(non_launder))
     chosen_bg = rng.choice(non_launder, size=pick_n, replace=False)
-    allowed_nodes = np.unique(np.concatenate([chosen_bg, np.fromiter(launder_nodes, dtype=np.int32)]))
+    allowed_nodes = np.unique(
+        np.concatenate([chosen_bg, inc_nodes, np.fromiter(launder_nodes, dtype=np.int32)])
+    )
 
+    # Induce a closed subgraph over allowed_nodes so 1-hop neighbors also retain their own context edges.
     in_sub = np.isin(bg_df["src_id"].to_numpy(), allowed_nodes) & np.isin(
         bg_df["dst_id"].to_numpy(), allowed_nodes
     )
-    sub_pos = np.flatnonzero(in_sub)
-    combined_pos = np.unique(np.concatenate([inc_pos, sub_pos]))
+    combined_pos = np.flatnonzero(in_sub)
     if len(combined_pos) > max_edges:
         chosen = rng.choice(combined_pos, size=max_edges, replace=False)
         combined_pos = np.sort(chosen)

@@ -114,13 +114,13 @@ class TemporalSplitConfig:
 class GnnHyperparamsConfig:
     """PyTorch CPU GraphSAGE and Edge-MLP optimization hyperparameters."""
 
-    hidden_dim: int = 64
+    hidden_dim: int = 32
     num_layers: int = 2
     dropout: float = 0.20
-    learning_rate: float = 3e-3
+    learning_rate: float = 4e-3
     weight_decay: float = 1e-4
-    epochs: int = 32
-    smoke_epochs: int = 10
+    epochs: int = 16
+    smoke_epochs: int = 8
     pos_weight_cap: float = 35.0
     snapshot_bucket_hours: int = 24
     seed: int = 42

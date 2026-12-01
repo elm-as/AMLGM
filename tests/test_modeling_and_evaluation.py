@@ -7,12 +7,20 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from src.core.aml_config import AmlPipelineConfig
-from src.evaluation.circuit_metrics import evaluate_aml_models
+from src.core.aml_contracts import AmlDataError
+from src.evaluation.circuit_metrics import (
+    _collect_test_positive_circuits,
+    _grow_negative_ego_subgraph,
+    _build_node_incident_map,
+    evaluate_aml_models,
+)
 from src.features.aml_motif_extractor import extract_causal_aml_motifs
 from src.features.temporal_graph_builder import build_temporal_graph
 from src.modeling.ablation_trainer import run_ablation_suite
+from src.modeling.edge_graphsage_model import train_directed_graphsage
 
 
 def _build_synthetic_graph_df() -> pd.DataFrame:
@@ -94,3 +102,49 @@ def test_graphsage_validation_invariant_to_future_test_edges(tmp_path: Path) -> 
     p_pert = run_ablation_suite(g_pert, m_pert, cfg)
     for orig_model, pert_model in zip(p_orig, p_pert):
         np.testing.assert_array_equal(orig_model.val_scores, pert_model.val_scores)
+
+
+def test_empty_graph_raises_aml_data_error(tmp_path: Path) -> None:
+    """Empty transaction graphs must raise AmlDataError cleanly instead of ValueError."""
+    cfg = AmlPipelineConfig.create_default(tmp_path)
+    empty_df = _build_synthetic_graph_df().iloc[0:0].copy()
+    graph = build_temporal_graph(empty_df, cfg.split, node_count=1)
+    motifs = extract_causal_aml_motifs(graph, cfg.split)
+    with pytest.raises(AmlDataError):
+        train_directed_graphsage(graph, motifs, cfg.hyperparams)
+
+
+def test_single_class_test_dense_does_not_crash(tmp_path: Path) -> None:
+    """All-zero test_dense labels must return finite fallback metrics without ValueError."""
+    cfg = AmlPipelineConfig.create_default(tmp_path)
+    cfg = replace(cfg, hyperparams=replace(cfg.hyperparams, epochs=3, hidden_dim=16))
+    df = _build_synthetic_graph_df()
+    df.loc[df["ts_min"] >= 7200, "is_laundering"] = 0
+    df.loc[df["ts_min"] >= 7200, "circuit_id"] = -1
+    graph = build_temporal_graph(df, cfg.split, node_count=55)
+    motifs = extract_causal_aml_motifs(graph, cfg.split)
+    preds = run_ablation_suite(graph, motifs, cfg)
+    report = evaluate_aml_models(graph, preds, recall_target=0.60)
+    assert len(report.ablation_rows) == 4
+    assert all(row.edge_roc_auc_dense == 0.0 for row in report.ablation_rows)
+
+
+def test_bidirectional_ego_and_dense_only_circuit_collection(tmp_path: Path) -> None:
+    """Verify incoming-edge BFS expansion and exclusion of synthetic tail circuits."""
+    cfg = AmlPipelineConfig.create_default(tmp_path)
+    rows = [
+        (1, 0, 8000, 100.0, "ACH", 0, -1, "NONE"),
+        (2, 1, 8010, 100.0, "ACH", 0, -1, "NONE"),
+        (3, 2, 8020, 100.0, "ACH", 0, -1, "NONE"),
+        (4, 5, 16000, 5000.0, "Wire", 1, 99, "CYCLE"),
+        (5, 4, 16050, 5000.0, "Wire", 1, 99, "CYCLE"),
+    ]
+    df = pd.DataFrame(rows, columns=_build_synthetic_graph_df().columns)
+    graph = build_temporal_graph(df, cfg.split, node_count=6)
+    pos_map, _ = _collect_test_positive_circuits(graph)
+    assert 99 not in pos_map
+
+    dense_bg = np.flatnonzero(graph.test_dense_mask & (graph.edge_label == 0))
+    adj = _build_node_incident_map(dense_bg, graph)
+    ego_edges = _grow_negative_ego_subgraph((0, 3), adj, graph)
+    assert len(ego_edges) == 3

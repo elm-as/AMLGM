@@ -24,8 +24,12 @@ def _build_results_dictionary(payload: AmlVisualizationPayload, config: AmlPipel
     """Serialize domain audit, split bounds, ablation KPIs, and pattern metrics to JSON."""
     graph = payload.graph
     eval_rep = payload.evaluation
-    gnn_row = eval_rep.ablation_rows[-1]
     rule_row = eval_rep.ablation_rows[0]
+    best_row = max(
+        eval_rep.ablation_rows,
+        key=lambda r: (r.circuit_pr_auc_mean, r.edge_pr_auc_dense),
+    )
+    gnn_row = eval_rep.ablation_rows[-1]
     return {
         "project": "AMLGM",
         "dataset": {
@@ -47,15 +51,17 @@ def _build_results_dictionary(payload: AmlVisualizationPayload, config: AmlPipel
             "leakage_check_passed": eval_rep.leakage_check_passed,
         },
         "primary_kpis": {
-            "best_model": gnn_row.model_name,
-            "edge_pr_auc_dense": gnn_row.edge_pr_auc_dense,
-            "edge_roc_auc_dense": gnn_row.edge_roc_auc_dense,
-            "edge_pr_auc_full": gnn_row.edge_pr_auc_full,
-            "circuit_pr_auc_max": gnn_row.circuit_pr_auc_max,
-            "circuit_pr_auc_mean": gnn_row.circuit_pr_auc_mean,
+            "best_model": best_row.model_name,
+            "edge_pr_auc_dense": best_row.edge_pr_auc_dense,
+            "edge_roc_auc_dense": best_row.edge_roc_auc_dense,
+            "edge_pr_auc_full": best_row.edge_pr_auc_full,
+            "circuit_pr_auc_max": best_row.circuit_pr_auc_max,
+            "circuit_pr_auc_mean": best_row.circuit_pr_auc_mean,
+            "gnn_circuit_pr_auc_mean": gnn_row.circuit_pr_auc_mean,
             "rule_circuit_pr_auc_max": rule_row.circuit_pr_auc_max,
-            "false_alert_reduction_pct": gnn_row.false_alert_reduction_pct,
+            "false_alert_reduction_pct": best_row.false_alert_reduction_pct,
             "matched_recall_target": eval_rep.matched_recall_target,
+            "best_precision_at_matched_recall": best_row.precision_at_matched_recall,
             "gnn_precision_at_matched_recall": gnn_row.precision_at_matched_recall,
             "rule_precision_at_matched_recall": rule_row.precision_at_matched_recall,
         },
