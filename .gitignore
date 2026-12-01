@@ -1,0 +1,28 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments & secrets
+.venv/
+venv/
+.env
+kaggle.json
+
+# Test, coverage & logs
+.pytest_cache/
+.coverage
+htmlcov/
+*.log
+
+# Notebook checkpoints
+.ipynb_checkpoints/
+
+# Raw & processed datasets (never commit bulk data)
+data/*.csv
+data/raw/*.csv
+data/raw/*.txt
+data/raw/*.zip
+data/processed/*
+!data/raw/.gitkeep
+!data/processed/.gitkeep
